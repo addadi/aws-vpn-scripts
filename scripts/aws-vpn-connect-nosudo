@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+set -e
+
+# AWS VPN connection script without sudo requirement
+# Uses Linux capabilities instead of privilege escalation
+
+BASE_DIR=$(realpath "$(dirname "$0")")
+CMD_NAME="aws-vpn-client"
+LOGGER="aws-vpn-logger"
+
+# Default paths (can be overridden by arguments)
+CMD_BIN="$BASE_DIR/build/$CMD_NAME"
+OPENVPN_BIN="$BASE_DIR/build/openvpn-glibc"
+OPENVPN_CONF="$BASE_DIR/build/ovpn.conf"
+VPN_CLIENT_UP="/usr/bin/update-systemd-resolved"
+VPN_CLIENT_DOWN="/usr/bin/update-systemd-resolved"
+
+# Connection state tracking
+CONNECTION_START_TIME=""
+RETRY_COUNT=0
+MAX_RETRIES=3
+
+function log_event() {
+    if command -v "$LOGGER" >/dev/null 2>&1; then
+        "$LOGGER" "$@"
+    else
+        # Fallback to simple logging
+        logger -t aws-vpn "[$2] $3"
+    fi
+}
+
+function check_capabilities() {
+    local openvpn_caps=$(getcap "$OPENVPN_BIN" 2>/dev/null || echo "")
+    
+    if [[ "$openvpn_caps" != *"cap_net_admin"* ]]; then
+        log_event failure CONFIG_FAIL "OpenVPN binary lacks required capabilities: $OPENVPN_BIN" "$RETRY_COUNT"
+        echo "Error: OpenVPN binary requires CAP_NET_ADMIN capability"
+        echo "Run: sudo setcap cap_net_admin,cap_net_raw=eip $OPENVPN_BIN"
+        return 1
+    fi
+    
+    log_event log info CAPABILITY_CHECK "OpenVPN capabilities verified: $openvpn_caps"
+    return 0
+}
+
+function parse_option_arg() {
+    if [[ -n "${2-}" ]] && [[ ${2:0:1} != "-" ]]; then
+        echo "$2"
+    else
+        log_event log err CONFIG_FAIL "Argument for $1 is missing"
+        exit 1
+    fi
+}
+
+function parse_args() {
+    while (( "$#" )); do
+        case "$1" in
+            --cmd)
+                CMD_BIN=$(parse_option_arg "$@")
+                shift 2
+                ;;
+            --ovpn)
+                OPENVPN_BIN=$(parse_option_arg "$@")
+                shift 2
+                ;;
+            --conf)
+                OPENVPN_CONF=$(parse_option_arg "$@")
+                shift 2
+                ;;
+            --up)
+                VPN_CLIENT_UP=$(parse_option_arg "$@")
+                shift 2
+                ;;
+            --down)
+                VPN_CLIENT_DOWN=$(parse_option_arg "$@")
+                shift 2
+                ;;
+            --retry-count)
+                RETRY_COUNT=$(parse_option_arg "$@")
+                shift 2
+                ;;
+            *)
+                log_event log err CONFIG_FAIL "Unknown option: $1"
+                exit 1
+                ;;
+        esac
+    done
+}
+
+function validate_environment() {
+    local errors=0
+    
+    # Check required binaries
+    if [[ ! -x "$CMD_BIN" ]]; then
+        log_event failure CONFIG_FAIL "AWS VPN client binary not found: $CMD_BIN" "$RETRY_COUNT"
+        ((errors++))
+    fi
+    
+    if [[ ! -x "$OPENVPN_BIN" ]]; then
+        log_event failure CONFIG_FAIL "OpenVPN binary not found: $OPENVPN_BIN" "$RETRY_COUNT"
+        ((errors++))
+    fi
+    
+    if [[ ! -f "$OPENVPN_CONF" ]]; then
+        log_event failure CONFIG_FAIL "OpenVPN config not found: $OPENVPN_CONF" "$RETRY_COUNT"
+        ((errors++))
+    fi
+    
+    # Check capabilities instead of sudo
+    if ! check_capabilities; then
+        ((errors++))
+    fi
+    
+    # Check DISPLAY for SAML authentication
+    if [[ -z "${DISPLAY:-}" ]]; then
+        log_event failure SAML_AUTH_FAIL "DISPLAY not set - SAML authentication will fail" "$RETRY_COUNT"
+        ((errors++))
+    fi
+    
+    return $errors
+}
+
+function obtain_saml_credentials() {
+    local saml_file="$1"
+    local log_file="$2"
+    
+    log_event state "DISCONNECTED" "SAML_AUTH" "Starting SAML authentication"
+    
+    local saml_start=$(date +%s)
+    
+    # Run aws-vpn-client for SAML authentication
+    if ! "$CMD_BIN" \
+        -ovpn "$OPENVPN_BIN" \
+        -config "$OPENVPN_CONF" \
+        -verbose \
+        > "$saml_file" 2> "$log_file"; then
+        
+        local saml_duration=$(($(date +%s) - saml_start))
+        log_event failure SAML_AUTH_FAIL "SAML authentication failed after ${saml_duration}s" "$RETRY_COUNT" \
+            "{\"duration\": $saml_duration, \"log_file\": \"$log_file\"}"
+        return 1
+    fi
+    
+    # Extract remote IP from logs
+    local remote_ip=$(grep 'Remote IP:' "$log_file" | awk '{print $NF}')
+    
+    if [[ -z "$remote_ip" ]]; then
+        log_event failure SAML_AUTH_FAIL "Could not determine remote IP from VPN client" "$RETRY_COUNT"
+        return 1
+    fi
+    
+    # Extract clean credentials (last 2 lines only)
+    if ! tail -2 "$saml_file" > "$saml_file.clean"; then
+        log_event failure SAML_AUTH_FAIL "Failed to extract clean SAML credentials" "$RETRY_COUNT"
+        return 1
+    fi
+    
+    chmod 600 "$saml_file.clean"
+    
+    local saml_duration=$(($(date +%s) - saml_start))
+    log_event success "SAML_AUTH" "${saml_duration}s" "Remote IP: $remote_ip"
+    
+    echo "$remote_ip"
+}
+
+function establish_vpn_connection() {
+    local remote_ip="$1"
+    local saml_file="$2"
+    
+    log_event state "SAML_AUTH" "CONNECTING" "Establishing OpenVPN connection to $remote_ip (no sudo)"
+    
+    local openvpn_start=$(date +%s)
+    
+    # Start OpenVPN WITHOUT sudo - using capabilities
+    if ! "$OPENVPN_BIN" \
+        --config "$OPENVPN_CONF" \
+        --remote "$remote_ip" 443 \
+        --up "$VPN_CLIENT_UP" --up-restart \
+        --down "$VPN_CLIENT_DOWN" --down-pre \
+        --auth-user-pass "$saml_file"; then
+        
+        local openvpn_duration=$(($(date +%s) - openvpn_start))
+        log_event failure OPENVPN_START_FAIL "OpenVPN connection failed after ${openvpn_duration}s (no sudo)" "$RETRY_COUNT" \
+            "{\"remote_ip\": \"$remote_ip\", \"duration\": $openvpn_duration, \"method\": \"capabilities\"}"
+        return 1
+    fi
+    
+    local openvpn_duration=$(($(date +%s) - openvpn_start))
+    log_event success "VPN_CONNECT" "${openvpn_duration}s" "Connected to $remote_ip (capabilities-based)"
+    
+    return 0
+}
+
+function connect_with_retry() {
+    local max_attempts=$((MAX_RETRIES + 1))
+    
+    for ((attempt=1; attempt<=max_attempts; attempt++)); do
+        RETRY_COUNT=$((attempt - 1))
+        
+        log_event log info CONNECTION_ATTEMPT "Attempt $attempt/$max_attempts (retry: $RETRY_COUNT, no-sudo mode)"
+        
+        # Validate environment
+        if ! validate_environment; then
+            if [[ $attempt -eq $max_attempts ]]; then
+                log_event failure CONFIG_FAIL "Environment validation failed after $max_attempts attempts" "$RETRY_COUNT"
+                return 1
+            fi
+            sleep 5
+            continue
+        fi
+        
+        # Define temporary files
+        local user_tmp_dir="${XDG_RUNTIME_DIR:-/tmp/$USER}"
+        mkdir -p "$user_tmp_dir"
+        
+        local saml_file="$user_tmp_dir/$CMD_NAME.saml"
+        local log_file="$user_tmp_dir/$CMD_NAME.log"
+        
+        # Clean up on exit
+        trap "rm -f \"$saml_file\" \"$saml_file.clean\" \"$log_file\"" EXIT
+        
+        # Obtain SAML credentials
+        local remote_ip
+        if ! remote_ip=$(obtain_saml_credentials "$saml_file" "$log_file"); then
+            if [[ $attempt -eq $max_attempts ]]; then
+                return 1
+            fi
+            sleep 10
+            continue
+        fi
+        
+        # Establish VPN connection
+        if establish_vpn_connection "$remote_ip" "$saml_file.clean"; then
+            local total_duration=$(($(date +%s) - CONNECTION_START_TIME))
+            log_event success "FULL_CONNECTION" "${total_duration}s" "Connected after $attempt attempts (no sudo)"
+            return 0
+        fi
+        
+        if [[ $attempt -eq $max_attempts ]]; then
+            log_event failure OPENVPN_START_FAIL "All connection attempts failed (no sudo)" "$RETRY_COUNT"
+            return 1
+        fi
+        
+        sleep 15
+    done
+}
+
+function main() {
+    CONNECTION_START_TIME=$(date +%s)
+    
+    log_event state "INIT" "STARTING" "AWS VPN connection starting (capabilities-based, no sudo)"
+    
+    parse_args "$@"
+    
+    # Log configuration
+    log_event log info CONFIG "Using CMD_BIN=$CMD_BIN, OPENVPN_BIN=$OPENVPN_BIN, OPENVPN_CONF=$OPENVPN_CONF (no sudo)"
+    
+    if connect_with_retry; then
+        log_event state "CONNECTED" "RUNNING" "VPN connection established successfully (no sudo)"
+        exit 0
+    else
+        log_event state "FAILED" "STOPPED" "VPN connection failed (no sudo)"
+        exit 1
+    fi
+}
+
+main "$@"

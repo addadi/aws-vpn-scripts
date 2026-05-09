@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+
+import sys
+import dbus
+import dbus.service
+import dbus.mainloop.glib
+from gi.repository import GLib
+import subprocess
+import threading
+import os
+import re
+import signal
+import time
+import socket
+import struct
+
+
+def _log(msg):
+    sys.stderr.write(f"nm-awsvpn: {msg}\n")
+    sys.stderr.flush()
+
+
+def dbus_variant(val):
+    if isinstance(val, str):
+        return dbus.String(val, variant_level=1)
+    elif isinstance(val, int):
+        return dbus.UInt32(val, variant_level=1)
+    return val
+
+
+VPN_SERVICE_STATE_STARTING = 3
+VPN_SERVICE_STATE_STARTED = 4
+VPN_SERVICE_STATE_STOPPING = 5
+VPN_SERVICE_STATE_STOPPED = 6
+
+NM_VPN_PLUGIN_FAILURE_CONNECT_FAILED = 3
+
+
+def _find_user():
+    for d in os.listdir("/run/user"):
+        try:
+            uid = int(d)
+            if uid != 0:
+                info = os.popen(f"getent passwd {uid}").read().strip()
+                if info:
+                    parts = info.split(":")
+                    return uid, parts[0]
+        except (ValueError, IndexError):
+            continue
+    return None, None
+
+
+class AWSVPNPlugin(dbus.service.Object):
+    def __init__(self, loop):
+        bus_name = dbus.service.BusName(
+            "org.freedesktop.NetworkManager.aws-vpn",
+            bus=dbus.SystemBus(),
+        )
+        dbus.service.Object.__init__(
+            self, bus_name, "/org/freedesktop/NetworkManager/VPN/Plugin"
+        )
+        self.loop = loop
+        self.connected = False
+        self.stop_event = threading.Event()
+        self.uid, self.username = _find_user()
+        _log(f"Plugin initialized (user: uid={self.uid} name={self.username})")
+
+    @dbus.service.method("org.freedesktop.NetworkManager.VPN.Plugin")
+    def Connect(self, *args, **kwargs):
+        self._start_connection()
+
+    @dbus.service.method("org.freedesktop.NetworkManager.VPN.Plugin")
+    def ConnectInteractive(self, *args, **kwargs):
+        self._start_connection()
+
+    def _start_connection(self):
+        _log("Connection requested")
+        self.StateChanged(dbus.UInt32(VPN_SERVICE_STATE_STARTING))
+        self.stop_event.clear()
+        self.connected = False
+        t = threading.Thread(target=self._do_connect, daemon=True)
+        t.start()
+
+    @dbus.service.method("org.freedesktop.NetworkManager.VPN.Plugin")
+    def Disconnect(self):
+        _log("Disconnect requested")
+        self.StateChanged(dbus.UInt32(VPN_SERVICE_STATE_STOPPING))
+        self.stop_event.set()
+        self._systemctl_user("stop", "awsvpn.service")
+        self.connected = False
+        self.StateChanged(dbus.UInt32(VPN_SERVICE_STATE_STOPPED))
+
+    @dbus.service.method(
+        "org.freedesktop.NetworkManager.VPN.Plugin",
+        in_signature="a{sa{sv}}",
+        out_signature="s",
+    )
+    def NeedSecrets(self, settings):
+        return dbus.String("")
+
+    @dbus.service.method("org.freedesktop.NetworkManager.VPN.Plugin")
+    def Stop(self):
+        self.Disconnect()
+        self.loop.quit()
+
+    @dbus.service.method(
+        "org.freedesktop.NetworkManager.VPN.Plugin", out_signature="u"
+    )
+    def GetState(self):
+        if self.connected:
+            return dbus.UInt32(VPN_SERVICE_STATE_STARTED)
+        return dbus.UInt32(VPN_SERVICE_STATE_INIT)
+
+    def _systemctl_user(self, *args):
+        if not self.uid or not self.username:
+            _log("ERROR: No user found")
+            return
+        env = dict(os.environ)
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path=/run/user/{self.uid}/bus"
+        env["XDG_RUNTIME_DIR"] = f"/run/user/{self.uid}"
+        cmd = ["sudo", "-Eu", self.username, "systemctl", "--user", "--no-block"] + list(args)
+        _log(f"Running: {' '.join(cmd)}")
+        result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
+        if result.returncode != 0:
+            _log(f"systemctl error: {result.stderr.strip()[:200]}")
+
+    def _do_connect(self):
+        try:
+            self._systemctl_user("start", "awsvpn.service")
+        except Exception as e:
+            _log(f"Start failed: {e}")
+            self._fail(f"Failed to start VPN: {e}")
+            return
+
+        for i in range(120):
+            if self.stop_event.is_set():
+                return
+            ip_info = self._get_tun0_info()
+            if ip_info:
+                _log(f"Connected: {ip_info}")
+                self._emit_config(ip_info)
+                return
+            time.sleep(2)
+
+        self._fail("VPN connection timeout waiting for tun0")
+
+    def _get_tun0_info(self):
+        try:
+            r = subprocess.run(
+                ["ip", "addr", "show", "tun0"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if r.returncode != 0:
+                return None
+            m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)/(\d+)", r.stdout)
+            if not m:
+                return None
+            ip_addr, prefix = m.group(1), int(m.group(2))
+
+            gateway = None
+            rr = subprocess.run(
+                ["ip", "route", "show", "dev", "tun0"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if rr.returncode == 0:
+                gm = re.search(r"via (\d+\.\d+\.\d+\.\d+)", rr.stdout)
+                if gm:
+                    gateway = gm.group(1)
+                else:
+                    # Directly connected: gateway is network+1
+                    import ipaddress
+                    net = ipaddress.ip_network(f"{ip_addr}/{prefix}", strict=False)
+                    gateway = str(net.network_address + 1)
+
+            ext_gateway = gateway or ip_addr
+            try:
+                with open(f"/home/{self.username}/.config/awsvpn/endpoints/default.ovpn") as f:
+                    for line in f:
+                        m_ext = re.match(r"^remote\s+(\S+)", line)
+                        if m_ext:
+                            host = m_ext.group(1)
+                            if re.match(r"^\d+\.\d+\.\d+\.\d+$", host):
+                                ext_gateway = host
+                            break
+            except Exception:
+                pass
+
+            return {
+                "address": ip_addr,
+                "prefix": prefix,
+                "gateway": gateway or ip_addr,
+                "ext_gateway": ext_gateway,
+            }
+        except Exception:
+            return None
+
+    def _ip_to_u32(self, ip_str):
+        return dbus.UInt32(struct.unpack("!I", socket.inet_aton(ip_str))[0], variant_level=1)
+
+    def _emit_config(self, info):
+        ext_gw = info.get("ext_gateway", info["address"])
+        config = dbus.Dictionary(
+            {
+                "tundev": dbus_variant("tun0"),
+                "gateway": self._ip_to_u32(ext_gw),
+            },
+            signature="sv",
+        )
+        _log(f"Emitting Config: gateway={ext_gw} as uint32")
+        self.Config(config)
+
+        int_gw = info.get("gateway", info["address"])
+        ip4 = dbus.Dictionary(
+            {
+                "address": self._ip_to_u32(info["address"]),
+                "prefix": dbus.UInt32(info["prefix"]),
+                "internal-gateway": self._ip_to_u32(int_gw),
+                "gateway": self._ip_to_u32(ext_gw),
+            },
+            signature="sv",
+        )
+        _log(f"Emitting Ip4Config: address={info['address']} prefix={info['prefix']} internal-gw={int_gw}")
+        self.Ip4Config(ip4)
+        self.StateChanged(dbus.UInt32(VPN_SERVICE_STATE_STARTED))
+        self.connected = True
+
+    def _fail(self, reason):
+        _log(f"FAIL: {reason}")
+        self.StateChanged(dbus.UInt32(VPN_SERVICE_STATE_STOPPED))
+        self.Failure(
+            dbus.UInt32(NM_VPN_PLUGIN_FAILURE_CONNECT_FAILED),
+            dbus.String(reason),
+        )
+
+    @dbus.service.signal("org.freedesktop.NetworkManager.VPN.Plugin", signature="u")
+    def StateChanged(self, state):
+        pass
+
+    @dbus.service.signal("org.freedesktop.NetworkManager.VPN.Plugin", signature="a{sv}")
+    def Config(self, config):
+        pass
+
+    @dbus.service.signal("org.freedesktop.NetworkManager.VPN.Plugin", signature="a{sv}")
+    def Ip4Config(self, config):
+        pass
+
+    @dbus.service.signal("org.freedesktop.NetworkManager.VPN.Plugin", signature="us")
+    def Failure(self, code, reason):
+        pass
+
+
+def main():
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    loop = GLib.MainLoop()
+    plugin = AWSVPNPlugin(loop)
+
+    def sigterm_handler(sig, frame):
+        plugin.Disconnect()
+        loop.quit()
+
+    signal.signal(signal.SIGTERM, sigterm_handler)
+    signal.signal(signal.SIGINT, sigterm_handler)
+
+    try:
+        loop.run()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

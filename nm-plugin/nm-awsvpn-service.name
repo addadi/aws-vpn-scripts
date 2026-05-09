@@ -1,0 +1,8 @@
+[VPN Connection]
+name=aws-vpn
+service=org.freedesktop.NetworkManager.aws-vpn
+program=/usr/lib/nm-awsvpn-service
+
+[GNOME]
+supports-external-ui-mode=no
+supports-hints=no

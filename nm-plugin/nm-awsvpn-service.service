@@ -1,0 +1,14 @@
+[Unit]
+Description=NetworkManager VPN Plugin for AWS VPN
+After=NetworkManager.service
+BindsTo=dbus.service
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.NetworkManager.aws-vpn
+ExecStart=/usr/lib/nm-awsvpn-service
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

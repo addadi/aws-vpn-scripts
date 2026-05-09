@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+
+# AWS VPN Force Restart Tool
+# Provides clean restart with cache clearing and debugging
+
+LOGGER="awsvpn-log"
+
+function log_event() {
+    logger -t awsvpn-restart "$1: $2"
+}
+
+function show_usage() {
+    echo "AWS VPN Force Restart Tool"
+    echo ""
+    echo "Usage: $0 [options]"
+    echo ""
+    echo "Options:"
+    echo "  --clear-cache    Clear SAML credentials cache"
+    echo "  --force          Force restart even if not running"
+    echo "  --debug          Show debug information"
+    echo "  --help           Show this help"
+    echo ""
+    echo "Examples:"
+    echo "  $0                    # Simple restart"
+    echo "  $0 --clear-cache      # Restart with cache clear"
+    echo "  $0 --debug            # Restart with debug info"
+}
+
+function clear_cache() {
+    echo "Clearing SAML cache..."
+    
+    # Clear runtime cache
+    rm -f /run/user/$UID/aws-vpn-client.saml* 2>/dev/null
+    
+    # Clear config cache
+    awsvpn-config clear-credentials 2>/dev/null || true
+    
+    log_event "info" "SAML cache cleared"
+    echo "✅ Cache cleared"
+}
+
+function show_debug_info() {
+    echo "=== AWS VPN Debug Information ==="
+    echo
+    
+    # Service status
+    echo "Service Status:"
+    systemctl --user is-active awsvpn.service 2>/dev/null && echo "  awsvpn.service: ACTIVE" || echo "  awsvpn.service: INACTIVE"
+    systemctl --user is-active awsvpn-monitor.service 2>/dev/null && echo "  awsvpn-monitor.service: ACTIVE" || echo "  awsvpn-monitor.service: INACTIVE"
+    echo
+    
+    # VPN interface
+    echo "VPN Interface:"
+    if ip addr show tun0 >/dev/null 2>&1; then
+        local vpn_ip=$(ip addr show tun0 | grep 'inet ' | awk '{print $2}' | cut -d/ -f1)
+        echo "  tun0: UP ($vpn_ip)"
+    else
+        echo "  tun0: DOWN"
+    fi
+    echo
+    
+    # Network info
+    echo "Network:"
+    echo "  Default route: $(ip route show default | head -1 | awk '{print $3 " via " $5}' 2>/dev/null || echo 'None')"
+    if command -v nmcli >/dev/null 2>&1; then
+        local ssid=$(nmcli -t -f active,ssid dev wifi | grep '^yes:' | cut -d: -f2 2>/dev/null || echo 'Not connected')
+        echo "  WiFi SSID: $ssid"
+    fi
+    echo
+    
+    # Cache status
+    echo "Cache Status:"
+    if [[ -f /run/user/$UID/aws-vpn-client.saml.clean ]]; then
+        local cache_age=$(stat -c %Y /run/user/$UID/aws-vpn-client.saml.clean 2>/dev/null)
+        local current_time=$(date +%s)
+        local age_hours=$(( (current_time - cache_age) / 3600 ))
+        echo "  SAML credentials: Cached (${age_hours}h old)"
+    else
+        echo "  SAML credentials: Not cached"
+    fi
+    echo
+    
+    # Recent failures
+    echo "Recent Issues:"
+    awsvpn-analyze summary 1 2>/dev/null | tail -5 || echo "  No analysis available"
+}
+
+function restart_services() {
+    local force="$1"
+    
+    echo "Restarting AWS VPN services..."
+    
+    # Stop services
+    if systemctl --user is-active awsvpn.service >/dev/null 2>&1 || [[ "$force" == "true" ]]; then
+        systemctl --user stop awsvpn.service awsvpn-monitor.service 2>/dev/null
+        echo "  Stopped services"
+        sleep 2
+    fi
+    
+    # Start services
+    systemctl --user start awsvpn.service awsvpn-monitor.service
+    echo "  Started services"
+    
+    # Wait for connection
+    echo "  Waiting for connection..."
+    local attempts=0
+    while [[ $attempts -lt 6 ]]; do  # 30 seconds max
+        sleep 5
+        if ip addr show tun0 >/dev/null 2>&1; then
+            local vpn_ip=$(ip addr show tun0 | grep 'inet ' | awk '{print $2}' | cut -d/ -f1)
+            echo "✅ VPN connected: $vpn_ip"
+            log_event "success" "VPN restarted successfully"
+            return 0
+        fi
+        ((attempts++))
+        echo "    Attempt $attempts/6..."
+    done
+    
+    echo "⚠️  VPN restart initiated but connection not confirmed"
+    echo "   Check: systemctl --user status awsvpn.service"
+    log_event "warning" "VPN restart completed but connection status unclear"
+}
+
+# Parse arguments
+CLEAR_CACHE=false
+FORCE=false
+DEBUG=false
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --clear-cache)
+            CLEAR_CACHE=true
+            shift
+            ;;
+        --force)
+            FORCE=true
+            shift
+            ;;
+        --debug)
+            DEBUG=true
+            shift
+            ;;
+        --help)
+            show_usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1"
+            show_usage
+            exit 1
+            ;;
+    esac
+done
+
+# Execute actions
+if [[ "$DEBUG" == "true" ]]; then
+    show_debug_info
+    echo
+fi
+
+if [[ "$CLEAR_CACHE" == "true" ]]; then
+    clear_cache
+    echo
+fi
+
+restart_services "$FORCE"

@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/awsvpn"
+CONFIG_FILE="$CONFIG_DIR/config"
+ENDPOINTS_DIR="$CONFIG_DIR/endpoints"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/aws-vpn"
+
+ensure_config_dir() {
+    mkdir -p "$CONFIG_DIR" "$ENDPOINTS_DIR" "$CACHE_DIR"
+    chmod 700 "$CACHE_DIR"
+}
+
+get_config_value() {
+    local key="$1"
+    local default="$2"
+
+    if [[ -f "$CONFIG_FILE" ]]; then
+        local val
+        val=$(grep "^$key=" "$CONFIG_FILE" 2>/dev/null | cut -d= -f2-)
+        if [[ -n "$val" ]]; then
+            echo "$val"
+        else
+            echo "$default"
+        fi
+    else
+        echo "$default"
+    fi
+}
+
+set_config_value() {
+    local key="$1"
+    local value="$2"
+
+    ensure_config_dir
+
+    if [[ ! -f "$CONFIG_FILE" ]]; then
+        echo "$key=$value" > "$CONFIG_FILE"
+    elif grep -q "^$key=" "$CONFIG_FILE"; then
+        sed -i "s|^$key=.*|$key=$value|" "$CONFIG_FILE"
+    else
+        echo "$key=$value" >> "$CONFIG_FILE"
+    fi
+}
+
+list_endpoints() {
+    echo "Available VPN endpoints:"
+    if [[ -d "$ENDPOINTS_DIR" ]]; then
+        for endpoint in "$ENDPOINTS_DIR"/*.ovpn; do
+            if [[ -f "$endpoint" ]]; then
+                local name
+                name=$(basename "$endpoint" .ovpn)
+                local default_marker=""
+                if [[ "$name" == "default" ]]; then
+                    default_marker=" (active)"
+                elif [[ -L "$ENDPOINTS_DIR/default.ovpn" ]] && [[ "$(readlink "$ENDPOINTS_DIR/default.ovpn")" == "$(basename "$endpoint")" ]]; then
+                    default_marker=" (default)"
+                fi
+                echo "  $name$default_marker"
+            fi
+        done
+    else
+        echo "  No endpoints configured"
+    fi
+}
+
+set_default_endpoint() {
+    local endpoint="$1"
+    local endpoint_file="$ENDPOINTS_DIR/$endpoint.ovpn"
+
+    if [[ ! -f "$endpoint_file" ]]; then
+        echo "Error: Endpoint '$endpoint' not found"
+        list_endpoints
+        return 1
+    fi
+
+    cd "$ENDPOINTS_DIR"
+    ln -sf "$endpoint.ovpn" default.ovpn
+    echo "Default endpoint set to: $endpoint"
+}
+
+add_endpoint() {
+    local name="$1"
+    local config_file="$2"
+
+    if [[ -z "$name" || -z "$config_file" ]]; then
+        echo "Usage: awsvpn-config add-endpoint <name> <config-file>"
+        return 1
+    fi
+
+    if [[ ! -f "$config_file" ]]; then
+        echo "Error: Config file not found: $config_file"
+        return 1
+    fi
+
+    ensure_config_dir
+    cp "$config_file" "$ENDPOINTS_DIR/$name.ovpn"
+    echo "Endpoint '$name' added"
+
+    if [[ ! -e "$ENDPOINTS_DIR/default.ovpn" ]]; then
+        set_default_endpoint "$name"
+    fi
+}
+
+show_config() {
+    echo "AWS VPN Configuration"
+    echo "  Config dir:  $CONFIG_DIR"
+    echo "  Endpoints:   $ENDPOINTS_DIR"
+    echo "  Cache:       $CACHE_DIR"
+    echo
+
+    if [[ -f "$CONFIG_FILE" ]]; then
+        echo "Settings:"
+        cat "$CONFIG_FILE"
+    else
+        echo "No config file. Run 'awsvpn-config init' to create one."
+    fi
+
+    echo
+    list_endpoints
+}
+
+init_config() {
+    ensure_config_dir
+
+    if [[ -f "$CONFIG_FILE" ]]; then
+        echo "Config exists at $CONFIG_FILE"
+        return 0
+    fi
+
+    cat > "$CONFIG_FILE" << 'EOF'
+retry_attempts=3
+retry_delay=10
+watchdog_interval=120
+EOF
+
+    echo "Config initialized at $CONFIG_FILE"
+    echo "Add endpoints with: awsvpn-config add-endpoint <name> <config.ovpn>"
+}
+
+clear_cache() {
+    rm -f "$CACHE_DIR"/session "$CACHE_DIR"/session.remote
+    rm -f /run/user/$(id -u)/aws-vpn-client.saml*
+    echo "SAML cache cleared"
+}
+
+case "${1:-show}" in
+    show|"")
+        show_config
+        ;;
+    init)
+        init_config
+        ;;
+    get)
+        get_config_value "$2" "$3"
+        ;;
+    set)
+        set_config_value "$2" "$3"
+        echo "Set: $2=$3"
+        ;;
+    list-endpoints)
+        list_endpoints
+        ;;
+    set-default)
+        set_default_endpoint "$2"
+        ;;
+    add-endpoint)
+        add_endpoint "$2" "$3"
+        ;;
+    clear-cache)
+        clear_cache
+        ;;
+    help)
+        echo "AWS VPN Configuration Management"
+        echo ""
+        echo "Usage: awsvpn-config {show|init|get|set|list-endpoints|set-default|add-endpoint|clear-cache|help}"
+        ;;
+    *)
+        echo "Unknown command: $1 (try 'awsvpn-config help')"
+        exit 1
+        ;;
+esac

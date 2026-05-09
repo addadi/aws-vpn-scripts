@@ -1,0 +1,245 @@
+#!/usr/bin/env bash
+
+# AWS VPN Connection Monitor with Improved Network Resilience
+# Handles network changes gracefully without unnecessary restarts
+
+LOGGER="awsvpn-log"
+CHECK_INTERVAL=300  # 5 minutes
+TOKEN_REFRESH_INTERVAL=28800  # 8 hours
+NETWORK_STABILIZATION_DELAY=30  # 30 seconds to let network stabilize
+VPN_HEALTH_CHECK_ATTEMPTS=3  # Check VPN health multiple times before restart
+
+# Network state tracking
+LAST_DEFAULT_ROUTE=""
+LAST_WIFI_SSID=""
+NETWORK_CHANGE_TIME=0
+
+function log_event() {
+    logger -t awsvpn-monitor "$2: $3"
+}
+
+function get_default_route() {
+    ip route show default | head -1 | awk '{print $3 " " $5}' 2>/dev/null || echo ""
+}
+
+function get_wifi_ssid() {
+    if command -v nmcli >/dev/null 2>&1; then
+        nmcli -t -f active,ssid dev wifi | grep '^yes:' | cut -d: -f2 2>/dev/null || echo ""
+    elif command -v iwgetid >/dev/null 2>&1; then
+        iwgetid -r 2>/dev/null || echo ""
+    else
+        echo ""
+    fi
+}
+
+function check_vpn_health() {
+    # Multiple checks to ensure VPN is truly healthy
+    local attempts=0
+    local healthy_checks=0
+    
+    while [[ $attempts -lt $VPN_HEALTH_CHECK_ATTEMPTS ]]; do
+        # Check 1: Interface exists and has IP
+        if ip addr show tun0 >/dev/null 2>&1; then
+            local vpn_ip=$(ip addr show tun0 | grep 'inet ' | awk '{print $2}' | cut -d/ -f1)
+            if [[ -n "$vpn_ip" ]]; then
+                # Check 2: Can reach VPN gateway (basic connectivity)
+                if ping -c 1 -W 2 "$vpn_ip" >/dev/null 2>&1; then
+                    ((healthy_checks++))
+                fi
+            fi
+        fi
+        
+        ((attempts++))
+        [[ $attempts -lt $VPN_HEALTH_CHECK_ATTEMPTS ]] && sleep 2
+    done
+    
+    # VPN is healthy if majority of checks passed
+    [[ $healthy_checks -gt $((VPN_HEALTH_CHECK_ATTEMPTS / 2)) ]]
+}
+
+function detect_network_change() {
+    local current_route=$(get_default_route)
+    local current_ssid=$(get_wifi_ssid)
+    local changed=false
+    
+    # Check if default route changed
+    if [[ -n "$LAST_DEFAULT_ROUTE" && "$current_route" != "$LAST_DEFAULT_ROUTE" ]]; then
+        log_event log info NETWORK_CHANGE "Default route changed: '$LAST_DEFAULT_ROUTE' -> '$current_route'"
+        LAST_DEFAULT_ROUTE="$current_route"
+        changed=true
+    fi
+    
+    # Check if WiFi SSID changed
+    if [[ -n "$LAST_WIFI_SSID" && -n "$current_ssid" && "$current_ssid" != "$LAST_WIFI_SSID" ]]; then
+        log_event log info NETWORK_CHANGE "WiFi SSID changed: '$LAST_WIFI_SSID' -> '$current_ssid'"
+        LAST_WIFI_SSID="$current_ssid"
+        changed=true
+    fi
+    
+    # Initialize if first run
+    if [[ -z "$LAST_DEFAULT_ROUTE" ]]; then
+        LAST_DEFAULT_ROUTE="$current_route"
+    fi
+    if [[ -z "$LAST_WIFI_SSID" ]]; then
+        LAST_WIFI_SSID="$current_ssid"
+    fi
+    
+    if [[ "$changed" == "true" ]]; then
+        NETWORK_CHANGE_TIME=$(date +%s)
+        return 0  # Network changed
+    fi
+    
+    return 1  # No change
+}
+
+function handle_network_change() {
+    local current_time=$(date +%s)
+    local time_since_change=$((current_time - NETWORK_CHANGE_TIME))
+    
+    # Wait for network to stabilize
+    if [[ $time_since_change -lt $NETWORK_STABILIZATION_DELAY ]]; then
+        log_event log info NETWORK_STABILIZING "Waiting for network to stabilize ($time_since_change/${NETWORK_STABILIZATION_DELAY}s)"
+        return 0  # Still stabilizing
+    fi
+    
+    # Network has stabilized, check if VPN is actually affected
+    if check_vpn_health; then
+        log_event success NETWORK_RESILIENT "VPN survived network change, no restart needed"
+        NETWORK_CHANGE_TIME=0  # Reset
+        return 0
+    else
+        log_event warning NETWORK_IMPACT "VPN affected by network change, restarting"
+        restart_vpn "network change impact"
+        # ALWAYS reset network change time to prevent loops
+        NETWORK_CHANGE_TIME=0
+        return 1
+    fi
+}
+
+function check_service_status() {
+    systemctl --user show -p ActiveState awsvpn.service 2>/dev/null | cut -d= -f2 || echo "unknown"
+}
+
+function check_service_result() {
+    systemctl --user show -p Result awsvpn.service 2>/dev/null | cut -d= -f2 || echo "unknown"
+}
+
+function restart_vpn() {
+    local reason="${1:-connection loss}"
+    log_event log warning RECONNECTION "Restarting VPN service due to $reason"
+    
+    # Clear cached credentials to force fresh SAML auth
+    awsvpn-config clear-credentials 2>/dev/null || true
+    
+    # Restart service
+    systemctl --user restart awsvpn.service
+    
+    # Wait for connection with better feedback
+    local attempts=0
+    while [[ $attempts -lt 12 ]]; do  # 2 minutes max
+        sleep 10
+        if check_vpn_health; then
+            log_event success RECONNECTION "VPN reconnected successfully after $reason"
+            return 0
+        fi
+        ((attempts++))
+        log_event log info RECONNECTION "Waiting for VPN connection ($attempts/12)"
+    done
+    
+    log_event failure RECONNECTION "VPN reconnection failed after 2 minutes ($reason)" 1
+    # Don't reset NETWORK_CHANGE_TIME here - let handle_network_change do it
+    return 1
+}
+
+function monitor_loop() {
+    log_event state "INIT" "MONITORING" "Improved VPN monitor started with network resilience"
+    
+    # Initialize network state
+    LAST_DEFAULT_ROUTE=$(get_default_route)
+    LAST_WIFI_SSID=$(get_wifi_ssid)
+    log_event log info NETWORK_INIT "Initial network state: route='$LAST_DEFAULT_ROUTE' ssid='$LAST_WIFI_SSID'"
+    
+    local last_token_refresh=$(date +%s)
+    
+    while true; do
+        local current_time=$(date +%s)
+        
+        # Handle network changes with stabilization
+        if detect_network_change; then
+            # Network change detected, but don't act immediately
+            log_event log info NETWORK_CHANGE "Network change detected, monitoring stability"
+        elif [[ $NETWORK_CHANGE_TIME -gt 0 ]]; then
+            # Handle pending network change
+            handle_network_change
+        fi
+        
+        # Check service status (only if no recent network change)
+        if [[ $NETWORK_CHANGE_TIME -eq 0 ]]; then
+            local service_state=$(check_service_status)
+            
+            case "$service_state" in
+                active)
+                    # Service is active, now check internal health
+                    if ! check_vpn_health; then
+                        log_event failure NETWORK_FAIL "VPN connection unhealthy while service is active, attempting reconnection" 0
+                        restart_vpn "connection health check"
+                    fi
+                    ;;
+                activating)
+                    # Still starting up (possibly SAML auth in progress), wait and see
+                    log_event log info SERVICE_STARTING "VPN service is still activating, waiting..."
+                    sleep 30
+                    continue
+                    ;;
+                inactive)
+                    # Check if manually stopped (result=success) vs failed
+                    local result=$(check_service_result)
+                    if [[ "$result" == "success" ]]; then
+                        log_event state "MONITORING" "STOPPED" "VPN service was manually stopped, monitor exiting"
+                        exit 0
+                    else
+                        # Service failed (not manually stopped), restart it
+                        log_event log warning SERVICE_DOWN "VPN service state is '$service_state' (result=$result), starting..."
+                        systemctl --user start awsvpn.service
+                        sleep 30
+                        continue
+                    fi
+                    ;;
+                failed)
+                    # Service failed (crashed), restart it
+                    log_event log warning SERVICE_DOWN "VPN service state is '$service_state', restarting..."
+                    systemctl --user restart awsvpn.service
+                    sleep 30
+                    continue
+                    ;;
+                *)
+                    # Unknown state, log and wait
+                    log_event log warning SERVICE_UNKNOWN "VPN service in unknown state: $service_state, waiting..."
+                    sleep 30
+                    continue
+                    ;;
+            esac
+        fi
+        
+        # Check if token refresh is needed (every 8 hours)
+        local time_since_refresh=$((current_time - last_token_refresh))
+        if [[ $time_since_refresh -gt $TOKEN_REFRESH_INTERVAL ]]; then
+            log_event log info TOKEN_REFRESH "Refreshing SAML token after 8 hours"
+            restart_vpn "token refresh"
+            last_token_refresh=$current_time
+        fi
+        
+        # Adaptive sleep - shorter during network changes
+        if [[ $NETWORK_CHANGE_TIME -gt 0 ]]; then
+            sleep 10  # Check more frequently during network changes
+        else
+            sleep $CHECK_INTERVAL  # Normal 5-minute interval
+        fi
+    done
+}
+
+# Handle signals gracefully
+trap "log_event state 'MONITORING' 'STOPPED' 'Improved VPN monitor stopped'; exit 0" SIGTERM SIGINT
+
+# Start monitoring
+monitor_loop

@@ -1,0 +1,200 @@
+#!/bin/bash
+# OpenVPN up-script wrapper for multi-VPN coexistence
+#
+# Called by OpenVPN as root (--up mechanism) after the tunnel is established.
+# Runs as ROOT — do NOT use sudo inside this script.
+#
+# Three functions:
+# 0. Pin OpenVPN endpoint route via physical gateway (prevents WG hijack)
+# 1. Detect any co-existing VPN interfaces and add exclusion routes
+# 2. Configure DNS domain routing via config file
+#
+# OpenVPN passes: $1=dev $2=mtu $3=$4=ip $5=mask $6=init|restart
+# Also sets env vars: trusted_ip, trusted_port, dev, ifconfig_local, etc.
+
+TUN_DEV="$1"
+TUN_ACTION="$6"
+
+/usr/bin/update-systemd-resolved "$@"
+
+if [[ "$TUN_ACTION" != "init" ]]; then
+    exit 0
+fi
+
+log() {
+    logger -t aws-vpn-multivpn "MULTI_VPN $1: $2"
+}
+
+find_user_home() {
+    local _uid _home
+    _uid=$(ls -d /run/user/[0-9]* 2>/dev/null | head -1 | grep -o '[0-9]*$')
+    [[ -n "$_uid" ]] && _home=$(getent passwd "$_uid" 2>/dev/null | cut -d: -f6)
+    echo "${_home:-$HOME}"
+}
+
+find_config() {
+    local filename="$1"
+    local user_home
+    user_home=$(find_user_home)
+    for f in "${user_home}/.config/awsvpn/$filename" "/etc/awsvpn/$filename"; do
+        if [[ -f "$f" ]]; then
+            echo "$f"
+            return 0
+        fi
+    done
+    return 1
+}
+
+log info "Multi-VPN setup for $TUN_DEV (remote=${trusted_ip:-?})"
+
+# ============================================================
+# STEP 0: PIN OPENVPN ENDPOINT ROUTE
+# ============================================================
+# When a full-tunnel VPN (e.g. WireGuard with allowed-ips 0.0.0.0/0)
+# is or becomes active, OpenVPN's encrypted traffic would route through
+# it, breaking the tunnel. Pin the remote endpoint via the physical
+# gateway so OpenVPN traffic always goes direct.
+
+pin_endpoint() {
+    local remote_ip="$1"
+    if [[ -z "$remote_ip" ]]; then
+        log warn "No trusted_ip from OpenVPN, skipping endpoint pin"
+        return 1
+    fi
+
+    local main_default
+    main_default=$(ip -4 route show table main default 2>/dev/null | head -1)
+    local phys_gw phys_dev
+    phys_gw=$(echo "$main_default" | sed -n 's/.*via \([^ ]*\).*/\1/p')
+    phys_dev=$(echo "$main_default" | sed -n 's/.*dev \([^ ]*\).*/\1/p')
+
+    if [[ -z "$phys_gw" || -z "$phys_dev" ]]; then
+        log warn "Cannot detect physical gateway for endpoint pin"
+        return 1
+    fi
+
+    if ip route show "$remote_ip/32" 2>/dev/null | grep -q "$phys_dev"; then
+        log info "Endpoint already pinned: $remote_ip via $phys_gw dev $phys_dev"
+        return 0
+    fi
+
+    if ip route replace "$remote_ip/32" via "$phys_gw" dev "$phys_dev" metric 10 2>/dev/null; then
+        log info "PINNED endpoint: $remote_ip/32 via $phys_gw dev $phys_dev metric 10"
+    else
+        log warn "Failed to pin endpoint $remote_ip"
+        return 1
+    fi
+}
+
+pin_endpoint "${trusted_ip:-}"
+
+# ============================================================
+# STEP 1: DETECT CO-EXISTING VPN INTERFACES + ADD ROUTES
+# ============================================================
+# Generic detection: find any active WireGuard (or other non-tun VPN)
+# interfaces and add exclusion routes for their networks so they
+# aren't captured by the broad routes AWS VPN pushes (e.g. 10.0.0.0/8).
+
+add_wg_route() {
+    local iface="$1" dest="$2"
+    if ip route show "$dest" 2>/dev/null | grep -q "$iface"; then
+        log info "Route $dest already exists for $iface"
+    else
+        if ip route add "$dest" dev "$iface" metric 50 2>/dev/null; then
+            log info "Added route: $dest dev $iface metric 50"
+        else
+            log warn "Failed to add route $dest dev $iface"
+        fi
+    fi
+}
+
+log info "Detecting co-existing VPN interfaces..."
+WG_IFACES=$(nmcli -t -f DEVICE,TYPE connection show --active 2>/dev/null | grep -i wireguard | cut -d: -f1)
+
+if [[ -z "$WG_IFACES" ]]; then
+    log info "No co-existing VPN interfaces detected"
+else
+    for wg_iface in $WG_IFACES; do
+        log info "WireGuard detected: $wg_iface"
+
+        while read -r line; do
+            [[ -z "$line" ]] && continue
+            addr_part=$(echo "$line" | awk '{print $3}')
+            [[ -z "$addr_part" ]] && continue
+            ip_addr=$(echo "$addr_part" | cut -d/ -f1)
+            prefix=$(echo "$addr_part" | cut -d/ -f2)
+            [[ -z "$ip_addr" || -z "$prefix" ]] && continue
+            net=$(python3 -c "import ipaddress; print(ipaddress.ip_network('$ip_addr/$prefix', strict=False))" 2>/dev/null)
+            [[ -n "$net" ]] && add_wg_route "$wg_iface" "$net"
+        done < <(ip -br -4 addr show dev "$wg_iface" 2>/dev/null)
+
+        if command -v resolvectl >/dev/null 2>&1; then
+            for dns_ip in $(resolvectl dns "$wg_iface" 2>/dev/null | awk '{for(i=3;i<=NF;i++) print $i}'); do
+                [[ "$dns_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+                add_wg_route "$wg_iface" "$dns_ip/32"
+            done
+        fi
+
+        WG_ROUTES_CONF=$(find_config "wg-routes.conf")
+        if [[ -n "$WG_ROUTES_CONF" ]]; then
+            log info "Reading WG routes from $WG_ROUTES_CONF"
+            while read -r net; do
+                net=$(echo "$net" | sed 's/#.*//' | xargs)
+                [[ -z "$net" ]] && continue
+                add_wg_route "$wg_iface" "$net"
+            done < "$WG_ROUTES_CONF"
+        fi
+    done
+fi
+
+# ============================================================
+# STEP 2: DNS DOMAIN ROUTING
+# ============================================================
+# Set specific routing domains on the AWS VPN tunnel interface so
+# AWS queries go through AWS VPN DNS, not WireGuard DNS.
+# Reads domains from config file: dns-domains.conf
+
+AWS_DNS="10.4.0.2"
+
+if command -v resolvectl >/dev/null 2>&1; then
+    resolvectl dns "$TUN_DEV" "$AWS_DNS" 2>/dev/null
+    if [[ $? -eq 0 ]]; then
+        log info "Set DNS for $TUN_DEV: $AWS_DNS"
+    else
+        log warn "Failed to set DNS for $TUN_DEV"
+    fi
+
+    DNS_DOMAINS_CONF=$(find_config "dns-domains.conf")
+    if [[ -n "$DNS_DOMAINS_CONF" ]]; then
+        log info "Reading DNS domains from $DNS_DOMAINS_CONF"
+        DOMAIN_ARGS=()
+        while read -r domain; do
+            domain=$(echo "$domain" | sed 's/#.*//' | xargs)
+            [[ -z "$domain" ]] && continue
+            DOMAIN_ARGS+=("$domain")
+        done < "$DNS_DOMAINS_CONF"
+        if [[ ${#DOMAIN_ARGS[@]} -gt 0 ]]; then
+            resolvectl domain "$TUN_DEV" "${DOMAIN_ARGS[@]}" 2>/dev/null
+            if [[ $? -eq 0 ]]; then
+                log info "Set DNS domains for $TUN_DEV: ${DOMAIN_ARGS[*]}"
+            else
+                log warn "Failed to set DNS domains for $TUN_DEV"
+            fi
+        fi
+    else
+        log warn "No dns-domains.conf found, DNS domains not configured"
+    fi
+
+    DNS_CHECK=$(timeout 5 resolvectl query prod-database-shard-00-00.7k4dw.mongodb.net 2>/dev/null | head -1)
+    if echo "$DNS_CHECK" | grep -q "192.168"; then
+        log info "DNS verification passed: MongoDB resolves to internal IP via $TUN_DEV"
+    elif echo "$DNS_CHECK" | grep -q "$TUN_DEV"; then
+        log info "DNS resolving via $TUN_DEV: $DNS_CHECK"
+    else
+        log warn "DNS may not be routing correctly: $DNS_CHECK"
+    fi
+else
+    log warn "resolvectl not available, DNS not configured"
+fi
+
+log info "Multi-VPN setup complete for $TUN_DEV"

@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+
+# AWS VPN Pattern Analysis Tool
+# Analyzes failure patterns from structured logs and journalctl
+
+LOG_DIR="/var/log/aws-vpn"
+PATTERN_LOG="$LOG_DIR/patterns.jsonl"
+
+function show_failure_summary() {
+    local days="${1:-7}"
+    
+    echo "=== AWS VPN Failure Analysis (last $days days) ==="
+    echo
+    
+    # Get failures from structured logs if available
+    if [[ -f "$PATTERN_LOG" ]]; then
+        echo "Structured Log Analysis:"
+        local since_date=$(date -d "$days days ago" -Iseconds)
+        
+        # Failure type breakdown
+        echo "Failure Types:"
+        jq -r --arg since "$since_date" '
+            select(.timestamp >= $since and .category == "FAILURE") |
+            .extra.failure_type
+        ' "$PATTERN_LOG" | sort | uniq -c | sort -nr
+        
+        echo
+        echo "Failure Timeline (last 24h):"
+        local yesterday=$(date -d "1 day ago" -Iseconds)
+        jq -r --arg since "$yesterday" '
+            select(.timestamp >= $since and .category == "FAILURE") |
+            "\(.timestamp | split("T")[0]) \(.timestamp | split("T")[1] | split("+")[0]) \(.extra.failure_type): \(.message)"
+        ' "$PATTERN_LOG" | tail -10
+        
+        echo
+    fi
+    
+    # Journalctl analysis
+    echo "Journalctl Analysis:"
+    echo "Recent AWS VPN errors:"
+    journalctl -t aws-vpn --since "$days days ago" -p err --no-pager | tail -10
+    
+    echo
+    echo "Service restart patterns:"
+    journalctl -u aws-vpn.service --since "$days days ago" | grep -E "(Started|Failed|stopped)" | tail -10
+}
+
+function show_success_rate() {
+    local days="${1:-7}"
+    
+    if [[ ! -f "$PATTERN_LOG" ]]; then
+        echo "No structured logs available. Install aws-vpn-logger first."
+        return 1
+    fi
+    
+    local since_date=$(date -d "$days days ago" -Iseconds)
+    
+    echo "=== Success Rate Analysis (last $days days) ==="
+    
+    local total_attempts=$(jq -r --arg since "$since_date" '
+        select(.timestamp >= $since and (.category == "SUCCESS" or .category == "FAILURE"))
+    ' "$PATTERN_LOG" | wc -l)
+    
+    local successful=$(jq -r --arg since "$since_date" '
+        select(.timestamp >= $since and .category == "SUCCESS")
+    ' "$PATTERN_LOG" | wc -l)
+    
+    local failed=$(jq -r --arg since "$since_date" '
+        select(.timestamp >= $since and .category == "FAILURE")
+    ' "$PATTERN_LOG" | wc -l)
+    
+    if [[ $total_attempts -gt 0 ]]; then
+        local success_rate=$(( (successful * 100) / total_attempts ))
+        echo "Total attempts: $total_attempts"
+        echo "Successful: $successful"
+        echo "Failed: $failed"
+        echo "Success rate: $success_rate%"
+    else
+        echo "No connection attempts recorded in the last $days days"
+    fi
+}
+
+function show_retry_patterns() {
+    if [[ ! -f "$PATTERN_LOG" ]]; then
+        echo "No structured logs available."
+        return 1
+    fi
+    
+    echo "=== Retry Pattern Analysis ==="
+    echo "Failures by retry count:"
+    jq -r '
+        select(.category == "FAILURE" and .extra.retry_count) |
+        .extra.retry_count
+    ' "$PATTERN_LOG" | sort -n | uniq -c | sort -nr
+}
+
+function export_for_debugging() {
+    local output_file="${1:-aws-vpn-debug-$(date +%Y%m%d-%H%M%S).json}"
+    
+    echo "Exporting debug information to $output_file..."
+    
+    {
+        echo "{"
+        echo "  \"export_time\": \"$(date -Iseconds)\","
+        echo "  \"system_info\": {"
+        echo "    \"hostname\": \"$(hostname)\","
+        echo "    \"kernel\": \"$(uname -r)\","
+        echo "    \"os\": \"$(lsb_release -d 2>/dev/null | cut -f2 || echo 'Unknown')\""
+        echo "  },"
+        
+        if [[ -f "$PATTERN_LOG" ]]; then
+            echo "  \"structured_logs\": ["
+            jq -c '.' "$PATTERN_LOG" | sed 's/$/,/' | sed '$s/,$//'
+            echo "  ],"
+        fi
+        
+        echo "  \"journalctl_logs\": ["
+        journalctl -t aws-vpn --since "7 days ago" --output=json --no-pager | sed 's/$/,/' | sed '$s/,$//'
+        echo "  ],"
+        
+        echo "  \"service_status\": ["
+        systemctl --user status aws-vpn.service --output=json --no-pager 2>/dev/null | sed 's/$/,/' | sed '$s/,$//' || echo ""
+        echo "  ]"
+        echo "}"
+    } > "$output_file"
+    
+    echo "Debug export complete: $output_file"
+}
+
+# Command line interface
+case "${1:-summary}" in
+    "summary"|"")
+        show_failure_summary "${2:-7}"
+        ;;
+    "success-rate")
+        show_success_rate "${2:-7}"
+        ;;
+    "retry-patterns")
+        show_retry_patterns
+        ;;
+    "export")
+        export_for_debugging "$2"
+        ;;
+    "help")
+        echo "Usage: $0 {summary|success-rate|retry-patterns|export|help} [days]"
+        echo "  summary [days]     - Show failure summary (default: 7 days)"
+        echo "  success-rate [days] - Show success rate analysis"
+        echo "  retry-patterns     - Show retry pattern analysis"
+        echo "  export [file]      - Export debug information to JSON"
+        echo "  help               - Show this help"
+        ;;
+    *)
+        echo "Unknown command: $1"
+        echo "Use '$0 help' for usage information"
+        exit 1
+        ;;
+esac

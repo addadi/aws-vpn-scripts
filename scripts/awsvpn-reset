@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+
+set -e
+
+AWSVPN_CLIENT="${AWSVPN_CLIENT:-/usr/bin/awsvpn-client}"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/aws-vpn"
+
+echo "Stopping AWS VPN service..."
+systemctl --user stop awsvpn.service 2>/dev/null || true
+
+echo "Clearing SAML session cache..."
+if [[ -x "$AWSVPN_CLIENT" ]]; then
+    "$AWSVPN_CLIENT" clear-cache
+fi
+rm -f "$CACHE_DIR"/session "$CACHE_DIR"/session.remote 2>/dev/null
+rm -f /run/user/$(id -u)/aws-vpn-client.saml* 2>/dev/null
+
+echo "AWS VPN reset complete. Start with: systemctl --user start awsvpn.service"

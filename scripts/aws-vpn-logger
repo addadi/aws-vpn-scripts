@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+
+# AWS VPN Structured Logger
+# Provides structured logging that integrates with journalctl while adding
+# failure pattern analysis capabilities
+
+SCRIPT_NAME="aws-vpn"
+LOG_DIR="/var/log/aws-vpn"
+PATTERN_LOG="$LOG_DIR/patterns.jsonl"
+
+# Ensure log directory exists (will be created by package installer)
+mkdir -p "$LOG_DIR" 2>/dev/null || true
+
+# Log levels (following systemd conventions)
+declare -A LOG_LEVELS=(
+    ["emerg"]=0    # System is unusable
+    ["alert"]=1    # Action must be taken immediately  
+    ["crit"]=2     # Critical conditions
+    ["err"]=3      # Error conditions
+    ["warning"]=4  # Warning conditions
+    ["notice"]=5   # Normal but significant condition
+    ["info"]=6     # Informational messages
+    ["debug"]=7    # Debug-level messages
+)
+
+# Failure categories for pattern analysis
+declare -A FAILURE_TYPES=(
+    ["SAML_AUTH_FAIL"]="SAML authentication failed"
+    ["OPENVPN_START_FAIL"]="OpenVPN process failed to start"
+    ["NETWORK_FAIL"]="Network connectivity issues"
+    ["TIMEOUT_FAIL"]="Operation timed out"
+    ["CONFIG_FAIL"]="Configuration error"
+    ["PERMISSION_FAIL"]="Permission denied"
+)
+
+function log_structured() {
+    local level="$1"
+    local category="$2"
+    local message="$3"
+    local extra_fields="${4:-}"
+    
+    local timestamp=$(date -Iseconds)
+    local pid=$$
+    
+    # Log to journalctl (primary logging)
+    logger -t "$SCRIPT_NAME" -p "user.$level" "[$category] $message"
+    
+    # Log structured data for pattern analysis (if writable)
+        # Validate and fix extra_fields JSON
+        if [[ -z "$extra_fields" ]] || ! echo "$extra_fields" | jq . >/dev/null 2>&1; then
+            extra_fields="{}"
+        fi
+    if [[ -w "$LOG_DIR" ]] 2>/dev/null; then
+        local json_entry=$(jq -n \
+            --arg timestamp "$timestamp" \
+            --arg level "$level" \
+            --arg category "$category" \
+            --arg message "$message" \
+            --arg pid "$pid" \
+            --argjson extra "$extra_fields" \
+            '{
+                timestamp: $timestamp,
+                level: $level,
+                category: $category,
+                message: $message,
+                pid: ($pid | tonumber),
+                extra: $extra
+            }')
+        echo "$json_entry" >> "$PATTERN_LOG"
+    fi
+}
+
+function log_failure() {
+    local failure_type="$1"
+    local details="$2"
+    local retry_count="${3:-0}"
+    local context="${4:-{}}"
+    
+    # Validate JSON context
+    if ! echo "$context" | jq . >/dev/null 2>&1; then
+        context="{}"
+    fi
+    
+    local extra_fields=$(jq -n \
+        --arg failure_type "$failure_type" \
+        --arg retry_count "$retry_count" \
+        --argjson context "$context" \
+        '{
+            failure_type: $failure_type,
+            retry_count: ($retry_count | tonumber),
+            context: $context
+        }')
+    
+    log_structured "err" "FAILURE" "$details" "$extra_fields"
+}
+
+function log_success() {
+    local operation="$1"
+    local duration="${2:-}"
+    local details="${3:-}"
+    
+    local extra_fields="{}"
+    if [[ -n "$duration" ]]; then
+        extra_fields=$(jq -n --arg duration "$duration" '{duration: $duration}')
+    fi
+    
+    log_structured "info" "SUCCESS" "$operation: $details" "$extra_fields"
+}
+
+function log_state_change() {
+    local from_state="$1"
+    local to_state="$2"
+    local reason="${3:-}"
+    
+    local extra_fields=$(jq -n \
+        --arg from_state "$from_state" \
+        --arg to_state "$to_state" \
+        --arg reason "$reason" \
+        '{
+            from_state: $from_state,
+            to_state: $to_state,
+            reason: $reason
+        }')
+    
+    log_structured "info" "STATE_CHANGE" "$from_state -> $to_state" "$extra_fields"
+}
+
+# Command line interface
+case "${1:-}" in
+    "failure")
+        log_failure "$2" "$3" "${4:-0}" "${5:-{}}"
+        ;;
+    "success")
+        log_success "$2" "${3:-}" "${4:-}"
+        ;;
+    "state")
+        log_state_change "$2" "$3" "${4:-}"
+        ;;
+    "log")
+        log_structured "$2" "$3" "$4" "${5:-}"
+        ;;
+    *)
+        echo "Usage: $0 {failure|success|state|log} [args...]"
+        echo "  failure <type> <details> [retry_count] [context_json]"
+        echo "  success <operation> [duration] [details]"
+        echo "  state <from> <to> [reason]"
+        echo "  log <level> <category> <message> [extra_json]"
+        exit 1
+        ;;
+esac

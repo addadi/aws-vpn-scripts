@@ -1,0 +1,13 @@
+# Allow members of the network group to run openvpn-aws without password
+# This eliminates the need for interactive sudo in the VPN service script
+#
+# Install: sudo cp 50-awsvpn-openvpn.rules /etc/polkit-1/rules.d/
+# OR: sudo cp awsvpn-openvpn /etc/sudoers.d/awsvpn-openvpn
+#
+# The sudoers approach is simpler and more reliable for CLI scripts.
+# The polkit approach is better for desktop integration (GUI prompts).
+
+# Option 1: sudoers (recommended for CLI/systemd usage)
+# File: /etc/sudoers.d/awsvpn-openvpn
+# Content:
+%network ALL=(root) NOPASSWD: /usr/bin/openvpn-aws

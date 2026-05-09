@@ -1,0 +1,4 @@
+# Allow users in the wheel group to run openvpn-aws without password
+# Install: sudo cp awsvpn-openvpn /etc/sudoers.d/awsvpn-openvpn
+# Verify: sudo visudo -c -f /etc/sudoers.d/awsvpn-openvpn
+%wheel ALL=(root) NOPASSWD: /usr/bin/openvpn-aws

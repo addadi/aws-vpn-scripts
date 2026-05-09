@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+
+# AWS VPN Debug Tool
+# Comprehensive debugging and status information
+
+function show_system_info() {
+    echo "=== System Information ==="
+    echo "Hostname: $(hostname)"
+    echo "User: $USER"
+    echo "Date: $(date)"
+    echo "Uptime: $(uptime -p 2>/dev/null || uptime)"
+    echo
+}
+
+function show_service_status() {
+    echo "=== Service Status ==="
+    
+    # Main service
+    local main_status=$(systemctl --user is-active awsvpn.service 2>/dev/null || echo "inactive")
+    echo "awsvpn.service: $main_status"
+    if [[ "$main_status" == "active" ]]; then
+        local main_pid=$(systemctl --user show awsvpn.service --property=MainPID --value 2>/dev/null)
+        echo "  PID: $main_pid"
+        local start_time=$(systemctl --user show awsvpn.service --property=ActiveEnterTimestamp --value 2>/dev/null)
+        echo "  Started: $start_time"
+    fi
+    
+    # Monitor service
+    local monitor_status=$(systemctl --user is-active awsvpn-monitor.service 2>/dev/null || echo "inactive")
+    echo "awsvpn-monitor.service: $monitor_status"
+    if [[ "$monitor_status" == "active" ]]; then
+        local monitor_pid=$(systemctl --user show awsvpn-monitor.service --property=MainPID --value 2>/dev/null)
+        echo "  PID: $monitor_pid"
+    fi
+    echo
+}
+
+function show_network_status() {
+    echo "=== Network Status ==="
+    
+    # VPN interface
+    if ip addr show tun0 >/dev/null 2>&1; then
+        echo "VPN Interface: UP"
+        ip addr show tun0 | grep -E "(inet |mtu )" | sed 's/^/  /'
+        
+        # VPN routes
+        echo "VPN Routes:"
+        ip route | grep tun0 | sed 's/^/  /' | head -5
+    else
+        echo "VPN Interface: DOWN"
+    fi
+    echo
+    
+    # Default route
+    echo "Default Route:"
+    ip route show default | sed 's/^/  /'
+    echo
+    
+    # WiFi status
+    if command -v nmcli >/dev/null 2>&1; then
+        echo "WiFi Status:"
+        local ssid=$(nmcli -t -f active,ssid dev wifi | grep '^yes:' | cut -d: -f2 2>/dev/null)
+        if [[ -n "$ssid" ]]; then
+            echo "  Connected to: $ssid"
+            nmcli -f SIGNAL,BARS,SECURITY dev wifi | grep "$ssid" | sed 's/^/  /'
+        else
+            echo "  Not connected to WiFi"
+        fi
+        echo
+    fi
+}
+
+function show_cache_status() {
+    echo "=== Cache Status ==="
+    
+    local runtime_cache="/run/user/$UID/aws-vpn-client.saml.clean"
+    if [[ -f "$runtime_cache" ]]; then
+        local cache_time=$(stat -c %Y "$runtime_cache" 2>/dev/null)
+        local current_time=$(date +%s)
+        local age_seconds=$((current_time - cache_time))
+        local age_hours=$((age_seconds / 3600))
+        local age_minutes=$(((age_seconds % 3600) / 60))
+        
+        echo "SAML Credentials: CACHED"
+        echo "  File: $runtime_cache"
+        echo "  Age: ${age_hours}h ${age_minutes}m"
+        echo "  Size: $(stat -c %s "$runtime_cache" 2>/dev/null || echo 0) bytes"
+        
+        # Check if near expiry (7+ hours)
+        if [[ $age_hours -ge 7 ]]; then
+            echo "  ⚠️  Near expiry (8h limit)"
+        fi
+    else
+        echo "SAML Credentials: NOT CACHED"
+        echo "  Next connection will require browser authentication"
+    fi
+    echo
+}
+
+function show_recent_logs() {
+    echo "=== Recent Logs (last 10 minutes) ==="
+    
+    echo "VPN Service Logs:"
+    journalctl --user -u awsvpn.service --since "10 minutes ago" --no-pager -n 5 2>/dev/null | sed 's/^/  /' || echo "  No recent logs"
+    echo
+    
+    echo "Monitor Service Logs:"
+    journalctl --user -u awsvpn-monitor.service --since "10 minutes ago" --no-pager -n 5 2>/dev/null | sed 's/^/  /' || echo "  No recent logs"
+    echo
+}
+
+function show_failure_analysis() {
+    echo "=== Failure Analysis ==="
+    
+    if command -v awsvpn-analyze >/dev/null 2>&1; then
+        awsvpn-analyze summary 1 2>/dev/null || echo "No analysis data available"
+    else
+        echo "Analysis tool not available"
+    fi
+    echo
+}
+
+function show_configuration() {
+    echo "=== Configuration ==="
+    
+    if command -v awsvpn-config >/dev/null 2>&1; then
+        awsvpn-config show 2>/dev/null | head -15 || echo "Configuration not available"
+    else
+        echo "Configuration tool not available"
+    fi
+    echo
+}
+
+function show_quick_actions() {
+    echo "=== Quick Actions ==="
+    echo "Restart VPN:           awsvpn-restart"
+    echo "Restart with cache:    awsvpn-restart --clear-cache"
+    echo "Clear cache only:      awsvpn-config clear-credentials"
+    echo "View live logs:        journalctl --user -u awsvpn.service -f"
+    echo "Service status:        systemctl --user status awsvpn.service"
+    echo "Stop VPN:              systemctl --user stop awsvpn.service awsvpn-monitor.service"
+    echo
+}
+
+# Main execution
+case "${1:-all}" in
+    "system")
+        show_system_info
+        ;;
+    "service")
+        show_service_status
+        ;;
+    "network")
+        show_network_status
+        ;;
+    "cache")
+        show_cache_status
+        ;;
+    "logs")
+        show_recent_logs
+        ;;
+    "analysis")
+        show_failure_analysis
+        ;;
+    "config")
+        show_configuration
+        ;;
+    "actions")
+        show_quick_actions
+        ;;
+    "all"|"")
+        show_system_info
+        show_service_status
+        show_network_status
+        show_cache_status
+        show_recent_logs
+        show_failure_analysis
+        show_quick_actions
+        ;;
+    *)
+        echo "Usage: $0 [system|service|network|cache|logs|analysis|config|actions|all]"
+        exit 1
+        ;;
+esac

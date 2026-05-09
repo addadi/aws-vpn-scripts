@@ -1,0 +1,141 @@
+#!/bin/bash
+# NetworkManager dispatcher script for multi-VPN coexistence
+#
+# Called by NetworkManager as root when a WireGuard interface changes state.
+# Handles: WG comes up while AWS VPN is already connected.
+# The reverse (AWS VPN comes up while WG is already up) is handled by
+# the OpenVPN --up script (aws-vpn-multivpn-up).
+
+IFACE="$1"
+ACTION="$2"
+
+IFACE_TYPE=$(nmcli -t -f DEVICE,TYPE connection show --active 2>/dev/null | grep "$IFACE" | cut -d: -f2)
+if [[ "$IFACE_TYPE" != "wireguard" ]]; then
+    exit 0
+fi
+
+logger -t aws-vpn-multivpn-dispatcher "WireGuard $IFACE action=$ACTION"
+
+find_user_home() {
+    local _uid _home
+    _uid=$(ls -d /run/user/[0-9]* 2>/dev/null | head -1 | grep -o '[0-9]*$')
+    [[ -n "$_uid" ]] && _home=$(getent passwd "$_uid" 2>/dev/null | cut -d: -f6)
+    echo "${_home:-$HOME}"
+}
+
+find_config() {
+    local filename="$1"
+    local user_home
+    user_home=$(find_user_home)
+    for f in "${user_home}/.config/awsvpn/$filename" "/etc/awsvpn/$filename"; do
+        if [[ -f "$f" ]]; then
+            echo "$f"
+            return 0
+        fi
+    done
+    return 1
+}
+
+case "$ACTION" in
+    up|vpn-up)
+        TUN_DEV=""
+        for dev in /sys/class/net/tun*; do
+            [[ -d "$dev" ]] || continue
+            devname=$(basename "$dev")
+            if ip route show dev "$devname" 2>/dev/null | grep -q "via"; then
+                TUN_DEV="$devname"
+                break
+            fi
+        done
+
+        if [[ -z "$TUN_DEV" ]]; then
+            logger -t aws-vpn-multivpn-dispatcher "No active AWS VPN tunnel, nothing to do"
+            exit 0
+        fi
+
+        logger -t aws-vpn-multivpn-dispatcher "AWS VPN active on $TUN_DEV, WireGuard $IFACE coming up"
+
+        # === STEP 1: PIN OPENVPN ENDPOINT ROUTE ===
+        OVPN_REMOTE=$(pgrep -a openvpn 2>/dev/null | grep -oP '(?<=--remote )\S+' | head -1)
+        if [[ -n "$OVPN_REMOTE" ]]; then
+            MAIN_DEFAULT=$(ip -4 route show table main default 2>/dev/null | head -1)
+            PHYS_GW=$(echo "$MAIN_DEFAULT" | sed -n 's/.*via \([^ ]*\).*/\1/p')
+            PHYS_DEV=$(echo "$MAIN_DEFAULT" | sed -n 's/.*dev \([^ ]*\).*/\1/p')
+            if [[ -n "$PHYS_GW" && -n "$PHYS_DEV" ]]; then
+                if ! ip route show "$OVPN_REMOTE/32" 2>/dev/null | grep -q "$PHYS_DEV"; then
+                    ip route replace "$OVPN_REMOTE/32" via "$PHYS_GW" dev "$PHYS_DEV" metric 10 2>/dev/null \
+                        && logger -t aws-vpn-multivpn-dispatcher "PINNED endpoint: $OVPN_REMOTE via $PHYS_GW dev $PHYS_DEV"
+                fi
+            fi
+        fi
+
+        # === STEP 2: ROUTE WG NETWORKS + DNS VIA WG ===
+        add_wg_route() {
+            local dest="$1"
+            if ip route show "$dest" 2>/dev/null | grep -q "$IFACE"; then
+                return 0
+            fi
+            if ip route add "$dest" dev "$IFACE" metric 50 2>/dev/null; then
+                logger -t aws-vpn-multivpn-dispatcher "Added route: $dest dev $IFACE metric 50"
+            fi
+        }
+
+        while read -r line; do
+            [[ -z "$line" ]] && continue
+            addr_part=$(echo "$line" | awk '{print $3}')
+            [[ -z "$addr_part" ]] && continue
+            ip_addr=$(echo "$addr_part" | cut -d/ -f1)
+            prefix=$(echo "$addr_part" | cut -d/ -f2)
+            [[ -z "$ip_addr" || -z "$prefix" ]] && continue
+            net=$(python3 -c "import ipaddress; print(ipaddress.ip_network('$ip_addr/$prefix', strict=False))" 2>/dev/null)
+            [[ -n "$net" ]] && add_wg_route "$net"
+        done < <(ip -br -4 addr show dev "$IFACE" 2>/dev/null)
+
+        if command -v resolvectl >/dev/null 2>&1; then
+            for dns_ip in $(resolvectl dns "$IFACE" 2>/dev/null | awk '{for(i=3;i<=NF;i++) print $i}'); do
+                [[ "$dns_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+                add_wg_route "$dns_ip/32"
+            done
+        fi
+
+        WG_ROUTES_CONF=$(find_config "wg-routes.conf")
+        if [[ -n "$WG_ROUTES_CONF" ]]; then
+            logger -t aws-vpn-multivpn-dispatcher "Reading WG routes from $WG_ROUTES_CONF"
+            while read -r net; do
+                net=$(echo "$net" | sed 's/#.*//' | xargs)
+                [[ -z "$net" ]] && continue
+                add_wg_route "$net"
+            done < "$WG_ROUTES_CONF"
+        fi
+
+        # === STEP 3: DNS DOMAIN ROUTING FOR AWS VPN ===
+        if command -v resolvectl >/dev/null 2>&1; then
+            resolvectl dns "$TUN_DEV" 10.4.0.2 2>/dev/null
+
+            DNS_DOMAINS_CONF=$(find_config "dns-domains.conf")
+            if [[ -n "$DNS_DOMAINS_CONF" ]]; then
+                logger -t aws-vpn-multivpn-dispatcher "Reading DNS domains from $DNS_DOMAINS_CONF"
+                DOMAIN_ARGS=()
+                while read -r domain; do
+                    domain=$(echo "$domain" | sed 's/#.*//' | xargs)
+                    [[ -z "$domain" ]] && continue
+                    DOMAIN_ARGS+=("$domain")
+                done < "$DNS_DOMAINS_CONF"
+                if [[ ${#DOMAIN_ARGS[@]} -gt 0 ]]; then
+                    resolvectl domain "$TUN_DEV" "${DOMAIN_ARGS[@]}" 2>/dev/null
+                    logger -t aws-vpn-multivpn-dispatcher "Set DNS domains for $TUN_DEV: ${DOMAIN_ARGS[*]}"
+                fi
+            else
+                logger -t aws-vpn-multivpn-dispatcher "No dns-domains.conf found"
+            fi
+        fi
+
+        logger -t aws-vpn-multivpn-dispatcher "Multi-VPN setup complete for $IFACE + $TUN_DEV"
+        ;;
+
+    down|vpn-down)
+        logger -t aws-vpn-multivpn-dispatcher "WireGuard $IFACE going down, AWS VPN unaffected"
+        ;;
+esac
+
+exit 0

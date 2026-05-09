@@ -1,0 +1,470 @@
+#!/usr/bin/env bash
+set -e
+
+# AWS VPN connection script with structured logging
+BASE_DIR=$(realpath "$(dirname "$0")")
+CMD_NAME="aws-vpn-client"
+LOGGER="aws-vpn-logger"
+
+# systemd-notify helper: reports status to systemd when running as Type=notify
+notify_systemd() {
+    if [[ -n "${NOTIFY_SOCKET:-}" ]]; then
+        systemd-notify "$@" 2>/dev/null || true
+    fi
+}
+
+# Default paths (can be overridden by arguments)
+# Use the aws-vpn-client that supports OpenVPN native SAML flow
+CMD_BIN="/usr/bin/aws-vpn-client"
+OPENVPN_BIN="/usr/bin/openvpn-aws"
+OPENVPN_CONF="${HOME}/.config/awsvpn/endpoints/default.ovpn"
+VPN_CLIENT_UP="/usr/bin/aws-vpn-multivpn-up"
+VPN_CLIENT_DOWN="/usr/bin/update-systemd-resolved"
+
+# Connection state tracking
+CONNECTION_START_TIME=""
+
+function log_event() {
+    if command -v "$LOGGER" >/dev/null 2>&1; then
+        "$LOGGER" "$@"
+    else
+        # Fallback to simple logging
+        logger -t aws-vpn "[$2] $3"
+    fi
+}
+
+function parse_option_arg() {
+    if [[ -n "${2-}" ]] && [[ ${2:0:1} != "-" ]]; then
+        echo "$2"
+    else
+        log_event log err CONFIG_FAIL "Argument for $1 is missing"
+        exit 1
+    fi
+}
+
+function parse_args() {
+    while (( "$#" )); do
+        case "$1" in
+            --cmd)
+                CMD_BIN=$(parse_option_arg "$@")
+                shift 2
+                ;;
+            --ovpn)
+                OPENVPN_BIN=$(parse_option_arg "$@")
+                shift 2
+                ;;
+            --conf)
+                OPENVPN_CONF=$(parse_option_arg "$@")
+                shift 2
+                ;;
+            --up)
+                VPN_CLIENT_UP=$(parse_option_arg "$@")
+                shift 2
+                ;;
+            --down)
+                VPN_CLIENT_DOWN=$(parse_option_arg "$@")
+                shift 2
+                ;;
+            *)
+                log_event log err CONFIG_FAIL "Unknown option: $1"
+                exit 1
+                ;;
+        esac
+    done
+}
+
+function validate_environment() {
+    local errors=0
+    
+    # Check required binaries
+    if [[ ! -x "$CMD_BIN" ]]; then
+        log_event failure CONFIG_FAIL "AWS VPN client binary not found: $CMD_BIN" "0"
+        ((errors++))
+    fi
+    
+    if [[ ! -x "$OPENVPN_BIN" ]]; then
+        log_event failure CONFIG_FAIL "OpenVPN binary not found: $OPENVPN_BIN" "0"
+        ((errors++))
+    fi
+    
+    if [[ ! -f "$OPENVPN_CONF" ]]; then
+        log_event failure CONFIG_FAIL "OpenVPN config not found: $OPENVPN_CONF" "0"
+        ((errors++))
+    fi
+    
+    # Check DISPLAY for SAML authentication
+    if [[ -z "${DISPLAY:-}" ]]; then
+        log_event failure SAML_AUTH_FAIL "DISPLAY not set - SAML authentication will fail" "0"
+        ((errors++))
+    fi
+    
+    return $errors
+}
+
+function obtain_saml_credentials() {
+    local saml_file="$1"
+    local log_file="$2"
+    
+    log_event state "DISCONNECTED" "SAML_AUTH" "Starting SAML authentication"
+    notify_systemd --status="SAML authentication: waiting for browser login..."
+    
+    # CRITICAL: Always clear old/expired credentials before getting new ones
+    rm -f "$saml_file" "$saml_file.clean" "$log_file" 2>/dev/null || true
+    
+    local saml_start=$(date +%s)
+    
+    # Run aws-vpn-client for SAML authentication (uses OpenVPN native SAML flow)
+    if ! "$CMD_BIN" \
+        -ovpn "$OPENVPN_BIN" \
+        -config "$OPENVPN_CONF" \
+        -verbose \
+        > "$saml_file" 2> "$log_file"; then
+        
+        local saml_duration=$(($(date +%s) - saml_start))
+        log_event failure SAML_AUTH_FAIL "SAML authentication failed after ${saml_duration}s" "0" \
+            "{\"duration\": $saml_duration, \"log_file\": \"$log_file\"}"
+        return 1
+    fi
+    
+    # Extract remote IP from logs
+    local remote_ip=$(grep 'Remote IP:' "$log_file" | awk '{print $NF}')
+    
+    if [[ -z "$remote_ip" ]]; then
+        log_event failure SAML_AUTH_FAIL "Could not determine remote IP from VPN client" "0"
+        return 1
+    fi
+    
+    # Extract clean credentials (last 2 lines only)
+    if ! tail -2 "$saml_file" > "$saml_file.clean"; then
+        log_event failure SAML_AUTH_FAIL "Failed to extract clean SAML credentials" "0"
+        return 1
+    fi
+    
+    chmod 600 "$saml_file.clean"
+    
+    local saml_duration=$(($(date +%s) - saml_start))
+    log_event success "SAML_AUTH" "${saml_duration}s" "Remote IP: $remote_ip"
+    
+    echo "$remote_ip"
+}
+
+function establish_vpn_connection() {
+    local remote_ip="$1"
+    local saml_file="$2"
+    
+    # Verify SAML credentials file exists and is not empty
+    if [[ ! -f "$saml_file" ]] || [[ ! -s "$saml_file" ]]; then
+        log_event failure OPENVPN_START_FAIL "SAML credentials file missing or empty: $saml_file" "0"
+        return 1
+    fi
+    
+    if [[ -n "$remote_ip" ]]; then
+        log_event state "SAML_AUTH" "CONNECTING" "Establishing OpenVPN connection to $remote_ip"
+    else
+        log_event state "SAML_AUTH" "CONNECTING" "Establishing OpenVPN connection (using config default)"
+    fi
+    notify_systemd --status="Connecting to VPN server ${remote_ip:-default}..."
+    
+    local openvpn_start=$(date +%s)
+    
+    # Define user_tmp_dir for OpenVPN log
+    local user_tmp_dir="${XDG_RUNTIME_DIR:-/tmp/$USER}"
+    
+    # Management socket for real-time OpenVPN state monitoring
+    local mgmt_dir="${user_tmp_dir}/awsvpn"
+    mkdir -p "$mgmt_dir"
+    local mgmt_sock="${mgmt_dir}/mgmt.sock"
+    rm -f "$mgmt_sock"
+    
+    # Build OpenVPN command
+    local openvpn_cmd=(sudo "$OPENVPN_BIN" --config "$OPENVPN_CONF")
+    
+    if [[ -n "$remote_ip" ]]; then
+        openvpn_cmd+=(--remote "$remote_ip" 443)
+    fi
+    
+    openvpn_cmd+=(--verb 4)
+    openvpn_cmd+=(--mute 20)
+    
+    local openvpn_log="${user_tmp_dir}/openvpn-$(date +%s).log"
+    openvpn_cmd+=(--log "$openvpn_log")
+    
+    # Management interface: real-time state events replace tun0 polling
+    # --management-hold: OpenVPN waits for "hold release" before connecting
+    openvpn_cmd+=(--management "$mgmt_sock" unix)
+    openvpn_cmd+=(--management-hold)
+    
+    openvpn_cmd+=(--up "$VPN_CLIENT_UP" --up-restart)
+    openvpn_cmd+=(--down "$VPN_CLIENT_DOWN" --down-pre)
+    openvpn_cmd+=(--auth-user-pass "$saml_file")
+    openvpn_cmd+=(--persist-tun)
+    openvpn_cmd+=(--persist-key)
+    
+    log_event log info OPENVPN_START "Starting OpenVPN with management interface: ${openvpn_cmd[*]}"
+    notify_systemd --status="Starting OpenVPN..."
+    
+    local openvpn_pid
+    "${openvpn_cmd[@]}" > "$openvpn_log" 2>&1 &
+    openvpn_pid=$!
+    
+    # Wait for management socket to appear (OpenVPN creates it on startup)
+    local mgmt_wait=0
+    while [[ ! -S "$mgmt_sock" ]] && [[ $mgmt_wait -lt 20 ]]; do
+        sleep 0.5
+        mgmt_wait=$((mgmt_wait + 1))
+        if ! kill -0 "$openvpn_pid" 2>/dev/null; then
+            log_event failure OPENVPN_START_FAIL "OpenVPN exited before management socket appeared" "0"
+            rm -f "$mgmt_sock"
+            return 1
+        fi
+    done
+    
+    if [[ ! -S "$mgmt_sock" ]]; then
+        log_event failure OPENVPN_START_FAIL "Management socket not created after ${mgmt_wait}s" "0"
+        kill "$openvpn_pid" 2>/dev/null || true
+        return 1
+    fi
+    
+    # Release hold — tell OpenVPN to proceed with connection
+    {
+        echo "state on"
+        echo "hold release"
+        echo "log on"
+    } | timeout 3 ncat -U "$mgmt_sock" >/dev/null 2>&1 || true
+    
+    log_event log info OPENVPN_MGMT "Released hold, monitoring state via management socket"
+    notify_systemd --status="OpenVPN connecting..."
+    
+    # Monitor state events from management socket
+    # OpenVPN states: CONNECTING -> WAIT -> AUTH -> GET_CONFIG -> CONNECTED
+    local connection_verified=false
+    local state_wait=0
+    local max_state_wait=60
+    
+    while [[ $state_wait -lt $max_state_wait ]]; do
+        if ! kill -0 "$openvpn_pid" 2>/dev/null; then
+            wait "$openvpn_pid" || true
+            local exit_code=$?
+            local error_msg=""
+            if [[ -f "$openvpn_log" ]]; then
+                error_msg=$(tail -20 "$openvpn_log" | grep -E "(AUTH|ERROR|exiting|SIGTERM)" | tail -3 | tr '\n' '; ')
+            fi
+            log_event failure OPENVPN_EXIT "OpenVPN exited during connection (code $exit_code): ${error_msg:-none}" "0"
+            rm -f "$mgmt_sock"
+            return 1
+        fi
+        
+        # Read current state from management interface
+        local state_output
+        state_output=$(echo "state" | timeout 2 ncat -U "$mgmt_sock" 2>/dev/null) || true
+        
+        if echo "$state_output" | grep -q "CONNECTED"; then
+            local vpn_ip
+            vpn_ip=$(echo "$state_output" | grep "CONNECTED" | head -1 | cut -d',' -f4)
+            
+            connection_verified=true
+            local connect_duration=$(($(date +%s) - openvpn_start))
+            log_event log info OPENVPN_VERIFY "Connected via mgmt interface (IP: ${vpn_ip:-unknown}, duration: ${connect_duration}s)"
+            
+            notify_systemd --ready
+            notify_systemd --status="Connected to AWS VPN (${vpn_ip:-connected})"
+            break
+        fi
+        
+        # Report connecting phases
+        if echo "$state_output" | grep -q "CONNECTING"; then
+            notify_systemd --status="Connecting to VPN server..."
+        elif echo "$state_output" | grep -q "AUTH"; then
+            notify_systemd --status="Authenticating with VPN server..."
+        elif echo "$state_output" | grep -q "WAIT"; then
+            notify_systemd --status="Waiting for VPN server response..."
+        elif echo "$state_output" | grep -q "GET_CONFIG"; then
+            notify_systemd --status="Receiving VPN configuration..."
+        fi
+        
+        sleep 2
+        state_wait=$((state_wait + 2))
+    done
+
+    if [[ "$connection_verified" == "false" ]]; then
+        log_event failure OPENVPN_START_FAIL "Connection not verified after ${state_wait}s via management interface" "0"
+        kill "$openvpn_pid" 2>/dev/null || true
+        sleep 1
+        kill -9 "$openvpn_pid" 2>/dev/null || true
+        return 1
+    fi
+    
+    # Connection verified, monitor OpenVPN with watchdog
+    local openvpn_duration=$(($(date +%s) - openvpn_start))
+    if [[ -n "$remote_ip" ]]; then
+        log_event success "VPN_CONNECT" "${openvpn_duration}s" "Connected to $remote_ip (PID: $openvpn_pid)"
+    else
+        log_event success "VPN_CONNECT" "${openvpn_duration}s" "Connected (using config default, PID: $openvpn_pid)"
+    fi
+    
+    # Watchdog loop: monitors VPN health, detects network changes
+    # Absorbs awsvpn-monitor logic directly — no separate service needed
+    local watchdog_interval=60
+    local last_heartbeat=$(date +%s)
+    local last_token_refresh=$(date +%s)
+    local token_refresh_interval=25200
+    
+    while kill -0 "$openvpn_pid" 2>/dev/null; do
+        sleep 5
+        local now=$(date +%s)
+        
+        if [[ $((now - last_token_refresh)) -gt $token_refresh_interval ]]; then
+            log_event log info TOKEN_REFRESH "Session approaching timeout, exiting for fresh auth"
+            notify_systemd --status="Refreshing SAML authentication..."
+            kill "$openvpn_pid" 2>/dev/null || true
+            return 1
+        fi
+        
+        if [[ $((now - last_heartbeat)) -ge $watchdog_interval ]]; then
+            if [[ -S "$mgmt_sock" ]]; then
+                local state_check
+                state_check=$(echo "state" | timeout 2 ncat -U "$mgmt_sock" 2>/dev/null) || true
+                if echo "$state_check" | grep -q "CONNECTED"; then
+                    notify_systemd WATCHDOG=1
+                    notify_systemd --status="Connected to AWS VPN (uptime: $((now - openvpn_start))s)"
+                    last_heartbeat=$now
+                else
+                    log_event log info WATCHDOG "OpenVPN reconnecting: $state_check"
+                    notify_systemd --status="OpenVPN reconnecting..."
+                    {
+                        echo "state on"
+                        echo "hold release"
+                        echo "log on"
+                    } | timeout 3 ncat -U "$mgmt_sock" >/dev/null 2>&1 || true
+                    log_event log info WATCHDOG "Released management-hold after ping-restart"
+                    last_heartbeat=$now
+                fi
+            else
+                notify_systemd WATCHDOG=1
+                notify_systemd --status="Connected to AWS VPN (uptime: $((now - openvpn_start))s)"
+                last_heartbeat=$now
+            fi
+        fi
+    done
+    
+    # OpenVPN exited
+    wait "$openvpn_pid" || true
+    local exit_code=$?
+    rm -f "$mgmt_sock"
+    
+    if [[ $exit_code -eq 0 ]]; then
+        log_event log info OPENVPN_EXIT "OpenVPN exited normally (code 0) - connection closed"
+        return 0
+    else
+        log_event log warning OPENVPN_EXIT "OpenVPN exited with code $exit_code - exiting for systemd restart"
+        # Return 1 so systemd restarts the service (Restart=on-abnormal)
+        return 1
+    fi
+}
+
+function connect_with_retry() {
+    local saml_file=""
+    local saml_clean=""
+    local remote_ip=""
+    local user_tmp_dir="${XDG_RUNTIME_DIR:-/tmp/$USER}"
+    mkdir -p "$user_tmp_dir"
+    saml_file="$user_tmp_dir/$CMD_NAME.saml"
+    local log_file="$user_tmp_dir/$CMD_NAME.log"
+    trap "rm -f \"$saml_file\" \"${saml_file}.clean\" \"$log_file\" \"${user_tmp_dir}/awsvpn/mgmt.sock\"" EXIT
+    
+    log_event log info CONNECTION_ATTEMPT "Starting connection attempt"
+    
+    if ! validate_environment; then
+        log_event failure CONFIG_FAIL "Environment validation failed" "0"
+        return 1
+    fi
+    
+    if ! remote_ip=$(obtain_saml_credentials "$saml_file" "$log_file"); then
+        log_event failure SAML_AUTH_FAIL "SAML authentication failed" "0"
+        return 1
+    fi
+    saml_clean="${saml_file}.clean"
+    
+    local max_stale_retries=2
+    local stale_retry=0
+    local stale_retry_delay=60
+    
+    while true; do
+        rm -f "${user_tmp_dir}"/openvpn-*.log 2>/dev/null
+        
+        if establish_vpn_connection "$remote_ip" "$saml_clean"; then
+            local total_duration=$(($(date +%s) - CONNECTION_START_TIME))
+            log_event success "FULL_CONNECTION" "${total_duration}s" "Connected"
+            return 0
+        fi
+
+        local last_log
+        last_log=$(ls -t "$user_tmp_dir"/openvpn-*.log 2>/dev/null | head -1)
+        local auth_error=""
+        if [[ -n "$last_log" ]]; then
+            auth_error=$(grep "AUTH_FAILED" "$last_log" 2>/dev/null | tail -1)
+        fi
+
+        if echo "$auth_error" | grep -q "Invalid username or password"; then
+            stale_retry=$((stale_retry + 1))
+            if [[ $stale_retry -le $max_stale_retries ]]; then
+                log_event log info STALE_SESSION "Server rejected (stale session), retry $stale_retry/$max_stale_retries in ${stale_retry_delay}s — reusing SAML assertion"
+                notify_systemd --status="Stale session, retrying in ${stale_retry_delay}s..."
+                sleep "$stale_retry_delay"
+                continue
+            else
+                log_event failure AUTH_FAIL "Server rejected SAML assertion after $max_stale_retries retries — stale session persists"
+                return 2
+            fi
+        elif [[ -n "$auth_error" ]]; then
+            log_event failure AUTH_FAIL "OpenVPN auth failed: $auth_error"
+            return 2
+        else
+            log_event failure CONNECT_FAIL "OpenVPN connection failed (no auth error)"
+            return 1
+        fi
+    done
+}
+
+function main() {
+    CONNECTION_START_TIME=$(date +%s)
+    
+    local stale_pids=$(pgrep -f "openvpn-aws.*--config.*awsvpn" 2>/dev/null)
+    if [[ -n "$stale_pids" ]]; then
+        log_event log info CLEANUP "Killing stale openvpn-aws processes: $stale_pids"
+        echo "$stale_pids" | xargs kill 2>/dev/null || true
+        sleep 1
+        echo "$stale_pids" | xargs kill -9 2>/dev/null || true
+    fi
+    
+    rm -f "${XDG_RUNTIME_DIR:-/tmp/$USER}/awsvpn/mgmt.sock" 2>/dev/null
+    
+    log_event state "INIT" "STARTING" "AWS VPN connection starting"
+    
+    parse_args "$@"
+    
+    log_event log info CONFIG "Using CMD_BIN=$CMD_BIN, OPENVPN_BIN=$OPENVPN_BIN, OPENVPN_CONF=$OPENVPN_CONF"
+    
+    local stale_saml=$(pgrep -x "aws-vpn-client" 2>/dev/null)
+    if [[ -n "$stale_saml" ]]; then
+        log_event log info CLEANUP "Killing stale aws-vpn-client: $stale_saml"
+        echo "$stale_saml" | xargs kill 2>/dev/null || true
+        sleep 2
+    fi
+    
+    connect_with_retry
+    local exit_code=$?
+    
+    if [[ $exit_code -eq 0 ]]; then
+        log_event state "CONNECTED" "RUNNING" "VPN connection established successfully"
+        exit 0
+    elif [[ $exit_code -eq 2 ]]; then
+        log_event state "FAILED" "STOPPED" "AUTH_FAILED — server rejected connection"
+        exit 2
+    else
+        log_event state "FAILED" "STOPPED" "VPN connection failed"
+        exit 1
+    fi
+}
+
+main "$@"
